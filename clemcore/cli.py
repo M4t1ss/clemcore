@@ -79,8 +79,39 @@ def list_games(game_selector: str, verbose: bool):
             print(game_name, wrapper.fill(game_spec["description"]))
 
 
-def experiment_filter(game: str, experiment: str, *, selected_experiment: str, game_ids: Optional[List[int]]):
-    if experiment != selected_experiment:
+def parse_game_ids(tokens: List[str]) -> List[int]:
+    """Parse game id CLI tokens: integers and inclusive ranges (e.g. 12-34)."""
+    game_ids: List[int] = []
+    seen = set()
+    for token in tokens:
+        if "-" in token:
+            start_str, end_str = token.split("-", 1)
+            if not start_str or not end_str:
+                raise ValueError(f"Invalid game id range: {token!r}")
+            try:
+                start, end = int(start_str), int(end_str)
+            except ValueError as exc:
+                raise ValueError(f"Invalid game id range: {token!r}") from exc
+            if start > end:
+                raise ValueError(f"Invalid game id range (start > end): {token!r}")
+            for game_id in range(start, end + 1):
+                if game_id not in seen:
+                    seen.add(game_id)
+                    game_ids.append(game_id)
+        else:
+            try:
+                game_id = int(token)
+            except ValueError as exc:
+                raise ValueError(f"Invalid game id: {token!r}") from exc
+            if game_id not in seen:
+                seen.add(game_id)
+                game_ids.append(game_id)
+    return game_ids
+
+
+def experiment_filter(game: str, experiment: str, *, selected_experiment: Optional[str],
+                      game_ids: Optional[List[int]]):
+    if selected_experiment is not None and experiment != selected_experiment:
         return []  # skip experiment
     if game_ids is None:
         return None  # allow all
@@ -92,6 +123,7 @@ def run(game_selector: Union[str, Dict, GameSpec],
         *,
         gen_args: Dict,
         experiment_name: str = None,
+        game_ids: List[int] = None,
         instances_filename: str = None,
         results_dir_path: Path = None,
         sub_selector: Callable[[str, str], List[int]] = None,
@@ -104,6 +136,9 @@ def run(game_selector: Union[str, Dict, GameSpec],
         gen_args: Text generation parameters for the backend; output length and temperature are implemented for the
             majority of model backends.
         experiment_name: Name of the experiment to run. Corresponds to the experiment key in the instances JSON file.
+        game_ids: Game instance ids to run (integers or inclusive ranges like 12-34). When set without
+            experiment_name, matching instances are run across all experiments. When combined with experiment_name,
+            only those ids within the selected experiment are run.
         instances_filename: Name of the instances JSON file to use for this benchmark run.
         results_dir_path: Path to the results directory in which to store the episode records.
         sub_selector: A callable mapping from (game_name, experiment_name) tuples to lists of game instance ids.
@@ -143,13 +178,17 @@ def run(game_selector: Union[str, Dict, GameSpec],
     all_start = datetime.now()
     for game_spec in game_specs:
         try:
-            if experiment_name:  # establish experiment filter, if given
-                logger.info("Only running experiment: %s", experiment_name)
+            if experiment_name or game_ids:  # establish instance filter, if given
+                if experiment_name:
+                    logger.info("Only running experiment: %s", experiment_name)
+                if game_ids:
+                    logger.info("Only running game instances with game_ids: %s", game_ids)
                 if sub_selector is None:
-                    sub_selector = partial(experiment_filter, selected_experiment=experiment_name, game_ids=None)
-                else:
-                    game_ids = sub_selector(game_spec.game_name, experiment_name)
                     sub_selector = partial(experiment_filter, selected_experiment=experiment_name, game_ids=game_ids)
+                elif experiment_name:
+                    resolved_game_ids = sub_selector(game_spec.game_name, experiment_name)
+                    sub_selector = partial(experiment_filter, selected_experiment=experiment_name,
+                                           game_ids=resolved_game_ids)
 
             with benchmark.load_from_spec(game_spec,
                                           instances_filename=instances_filename,
@@ -232,10 +271,17 @@ def cli(args: argparse.Namespace):
     if args.command_name == "run":
         start = datetime.now()
         try:
+            game_ids = None
+            if args.game_ids:
+                try:
+                    game_ids = parse_game_ids(args.game_ids)
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
             run(args.game,
                 model_selectors=backends.ModelSpec.from_strings(args.models),
                 gen_args=read_gen_args(args),
                 experiment_name=args.experiment_name,
+                game_ids=game_ids,
                 instances_filename=args.instances_filename,
                 results_dir_path=args.results_dir,
                 force_sequential=args.sequential)
@@ -327,6 +373,10 @@ def main():
       Default: None.""")
     run_parser.add_argument("-e", "--experiment_name", type=str,
                             help="Optional argument to only run a specific experiment")
+    run_parser.add_argument("--game_ids", type=str, nargs="+", metavar="ID",
+                            help="Optional argument to only run specific game instance ids. "
+                                 "Each ID is an integer or an inclusive range (e.g. 12-34 runs 12 through 34). "
+                                 "Across all experiments unless --experiment_name is set.")
     run_parser.add_argument("-g", "--game", type=str,
                             required=True, help="A specific game name (see ls), or a GameSpec-like JSON string object.")
     run_parser.add_argument("-t", "--temperature", type=float, default=0.0,
